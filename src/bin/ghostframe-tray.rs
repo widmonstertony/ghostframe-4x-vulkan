@@ -70,7 +70,7 @@ mod app {
         height: u64,
         real: f64,
         shown: f64,
-        enabled: bool,
+        multiplier: u32,
     }
 
     fn data_dir() -> PathBuf {
@@ -98,6 +98,8 @@ mod app {
             }
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            let enabled = v["enabled"].as_bool().unwrap_or(false);
+            let multiplier = v["multiplier"].as_u64().map(|m| m as u32).unwrap_or(if enabled { 4 } else { 1 });
             games.push(Game {
                 pid: v["pid"].as_u64().unwrap_or(0),
                 exe: v["exe"].as_str().unwrap_or("?").to_string(),
@@ -105,15 +107,15 @@ mod app {
                 height: v["height"].as_u64().unwrap_or(0),
                 real: v["real_fps"].as_f64().unwrap_or(0.0),
                 shown: v["shown_fps"].as_f64().unwrap_or(0.0),
-                enabled: v["enabled"].as_bool().unwrap_or(true),
+                multiplier,
             });
         }
         games.sort_by(|a, b| a.exe.cmp(&b.exe).then(a.pid.cmp(&b.pid)));
         games
     }
 
-    /// Store `exe=on|off` in games.cfg, which the layer re-reads every second.
-    fn set_enabled(exe: &str, on: bool) {
+    /// Store `exe=off|2x|3x|4x` in games.cfg, which the layer re-reads every second.
+    fn set_multiplier(exe: &str, mult: u32) {
         let path = data_dir().join("games.cfg");
         let old = std::fs::read_to_string(&path).unwrap_or_default();
         let mut lines: Vec<String> = old
@@ -122,9 +124,15 @@ mod app {
             .map(str::to_string)
             .collect();
         if lines.is_empty() {
-            lines.push("# ghostframe per-game settings (written by the tray app)".into());
+            lines.push("# ghostframe-4x per-game settings (written by the tray app)".into());
         }
-        lines.push(format!("{exe}={}", if on { "on" } else { "off" }));
+        let val = match mult {
+            2 => "2x",
+            3 => "3x",
+            4 => "4x",
+            _ => "off",
+        };
+        lines.push(format!("{exe}={val}"));
         let _ = std::fs::create_dir_all(data_dir());
         let _ = std::fs::write(&path, lines.join("\n") + "\n");
     }
@@ -158,9 +166,9 @@ mod app {
         t: &'static Text,
         tray: Option<TrayIcon>,
         games: Vec<Game>,
-        shape: Vec<(u64, String, bool)>,
+        shape: Vec<(u64, String, u32)>,
         fps_items: BTreeMap<u64, MenuItem>,
-        toggles: Vec<(MenuId, String)>,
+        toggles: Vec<(MenuId, String, u32)>,
         autostart_id: Option<MenuId>,
         quit_id: Option<MenuId>,
         next_refresh: Instant,
@@ -168,8 +176,8 @@ mod app {
 
     impl Tray {
         fn label(g: &Game, t: &Text) -> String {
-            if g.enabled {
-                format!("\u{25b6}  {}   {:.0} \u{2192} {:.0} FPS   {}\u{00d7}{}", g.exe, g.real, g.shown, g.width, g.height)
+            if g.multiplier > 1 {
+                format!("\u{25b6}  {}   {:.0} \u{2192} {:.0} FPS ({}\u{00d7})   {}\u{00d7}{}", g.exe, g.real, g.shown, g.multiplier, g.width, g.height)
             } else {
                 format!("\u{25b6}  {}   {:.0} FPS ({})   {}\u{00d7}{}", g.exe, g.real, t.off_now, g.width, g.height)
             }
@@ -177,10 +185,10 @@ mod app {
 
         fn tooltip(&self) -> String {
             match self.games.as_slice() {
-                [] => format!("ghostframe \u{00b7} {}", self.t.tip_idle),
-                [g] if g.enabled => format!("ghostframe \u{00b7} {} {:.0} \u{2192} {:.0} FPS", g.exe, g.real, g.shown),
-                [g] => format!("ghostframe \u{00b7} {} ({})", g.exe, self.t.off_now),
-                gs => format!("ghostframe \u{00b7} {} games", gs.len()),
+                [] => format!("ghostframe-4x \u{00b7} {}", self.t.tip_idle),
+                [g] if g.multiplier > 1 => format!("ghostframe-4x \u{00b7} {} {:.0} \u{2192} {:.0} FPS ({}\u{00d7})", g.exe, g.real, g.shown, g.multiplier),
+                [g] => format!("ghostframe-4x \u{00b7} {} ({})", g.exe, self.t.off_now),
+                gs => format!("ghostframe-4x \u{00b7} {} games", gs.len()),
             }
         }
 
@@ -188,7 +196,7 @@ mod app {
         /// update the frame-rate labels in place.
         fn refresh(&mut self) {
             self.games = running_games();
-            let shape: Vec<(u64, String, bool)> = self.games.iter().map(|g| (g.pid, g.exe.clone(), g.enabled)).collect();
+            let shape: Vec<(u64, String, u32)> = self.games.iter().map(|g| (g.pid, g.exe.clone(), g.multiplier)).collect();
             if shape != self.shape || self.tray.is_none() {
                 self.shape = shape;
                 self.rebuild();
@@ -220,10 +228,12 @@ mod app {
                     let _ = menu.append(&PredefinedMenuItem::separator());
                 }
                 let info = MenuItem::new(Self::label(g, t), false, None);
-                let toggle = CheckMenuItem::new(format!("      {}", t.generation), true, g.enabled, None);
                 let _ = menu.append(&info);
-                let _ = menu.append(&toggle);
-                self.toggles.push((toggle.id().clone(), g.exe.clone()));
+                for (mult, label_txt) in [(1u32, "Off"), (2, "2\u{00d7}"), (3, "3\u{00d7}"), (4, "4\u{00d7}")] {
+                    let item = CheckMenuItem::new(format!("      {} ({})", t.generation, label_txt), true, g.multiplier == mult, None);
+                    let _ = menu.append(&item);
+                    self.toggles.push((item.id().clone(), g.exe.clone(), mult));
+                }
                 self.fps_items.insert(g.pid, info);
             }
             let _ = menu.append(&PredefinedMenuItem::separator());
@@ -259,9 +269,8 @@ mod app {
                     self.shape.clear(); // rebuild to show the new state
                     continue;
                 }
-                if let Some((_, exe)) = self.toggles.iter().find(|(id, _)| *id == ev.id).cloned() {
-                    let now = self.games.iter().find(|g| g.exe == exe).is_none_or(|g| g.enabled);
-                    set_enabled(&exe, !now);
+                if let Some((_, exe, mult)) = self.toggles.iter().find(|(id, _, _)| *id == ev.id).cloned() {
+                    set_multiplier(&exe, mult);
                     // The layer confirms through its next status file.
                     self.next_refresh = Instant::now() + Duration::from_millis(1200);
                 }
@@ -309,7 +318,7 @@ mod app {
             t: if ru { &RU } else { &EN },
             tray: None,
             games: Vec::new(),
-            shape: vec![(u64::MAX, String::new(), false)],
+            shape: vec![(u64::MAX, String::new(), 0)],
             fps_items: BTreeMap::new(),
             toggles: Vec::new(),
             autostart_id: None,

@@ -105,15 +105,15 @@ static SWAPCHAINS: Mutex<Option<HashMap<u64, SwapchainData>>> = Mutex::new(None)
 /// This process's entry in the tray (outer None: not created yet).
 static SESSION: Mutex<Option<Option<session::Session>>> = Mutex::new(None);
 
-/// Whether frame generation is switched on for this game right now.
-fn generation_on() -> bool {
+/// Current frame generation multiplier for this game (1 = off, 2 = 2x, 3 = 3x, 4 = 4x).
+fn generation_multiplier() -> u32 {
     let mut s = SESSION.lock().unwrap();
-    s.get_or_insert_with(session::Session::new).as_ref().is_some_and(|s| s.enabled)
+    s.get_or_insert_with(session::Session::new).as_ref().map_or(1, |s| s.multiplier)
 }
 
-fn report_frame(generated: bool, extent: vk::Extent2D) {
+fn report_frame(generated: u64, extent: vk::Extent2D) {
     if let Some(Some(s)) = SESSION.lock().unwrap().as_mut() {
-        s.frame(generated as u64, extent.width, extent.height);
+        s.frame(generated, extent.width, extent.height);
     }
 }
 
@@ -345,8 +345,8 @@ unsafe extern "system" fn create_swapchain(
         let need = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
         if ok && caps.supported_usage_flags.contains(need) {
             info.image_usage |= need;
-            // One extra image to hold the generated frame.
-            info.min_image_count += 1;
+            // Up to 3 extra images to hold generated sub-frames (for up to 4x MFG).
+            info.min_image_count += 3;
             if caps.max_image_count != 0 {
                 info.min_image_count = info.min_image_count.min(caps.max_image_count);
             }
@@ -397,14 +397,15 @@ unsafe extern "system" fn queue_present(queue: vk::Queue, info: *const vk::Prese
     };
     let extent = sc.extent;
     // Not switched on in the tray (the default): the game runs untouched,
-    // and the engine is not even created until the first click.
-    if !sc.supported || sc.failed || !generation_on() {
+    // and the engine is not even created until enabled.
+    let mult = generation_multiplier();
+    if !sc.supported || sc.failed || mult <= 1 {
         if let Some(g) = sc.fg.as_mut() {
             g.pause();
         }
         drop(sw);
         let r = pass(&d);
-        report_frame(false, extent);
+        report_frame(0, extent);
         return r;
     }
     if sc.fg.is_none() && d.set_loader_data.is_none() {
@@ -440,7 +441,7 @@ unsafe extern "system" fn queue_present(queue: vk::Queue, info: *const vk::Prese
             }
         }
     }
-    let (r, generated) = sc.fg.as_mut().unwrap().present(queue, &*info);
+    let (r, generated) = sc.fg.as_mut().unwrap().present(queue, &*info, mult);
     drop(sw);
     report_frame(generated, extent);
     r

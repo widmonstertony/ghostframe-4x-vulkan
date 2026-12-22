@@ -13,6 +13,7 @@ const MIN_LEVEL: u32 = 48;
 const COARSE_RANGE: i32 = 6;
 const LAMBDA: f32 = 0.002;
 const RING: usize = 3;
+const MAX_GEN: usize = 3;
 
 fn spirv(bytes: &[u8]) -> Vec<u32> {
     bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
@@ -101,9 +102,9 @@ struct Pass {
 struct RingEntry {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
-    acquired: vk::Semaphore,
+    acquired: [vk::Semaphore; MAX_GEN],
     real_done: vk::Semaphore,
-    gen_done: vk::Semaphore,
+    gen_done: [vk::Semaphore; MAX_GEN],
 }
 
 pub struct FrameGen {
@@ -125,7 +126,9 @@ pub struct FrameGen {
     pool: vk::DescriptorPool,
     pyr_sets: [Vec<vk::DescriptorSet>; 2],
     passes: Vec<Pass>,
-    compose_sets: [vk::DescriptorSet; 2],
+    compose_2x: [[vk::DescriptorSet; 2]; 1],
+    compose_3x: [[vk::DescriptorSet; 2]; 2],
+    compose_4x: [[vk::DescriptorSet; 2]; 3],
     ubufs: Vec<Buf>,
     cmd_pool: vk::CommandPool,
     ring: Vec<RingEntry>,
@@ -362,7 +365,9 @@ impl FrameGen {
             pool: vk::DescriptorPool::null(),
             pyr_sets: [Vec::new(), Vec::new()],
             passes: Vec::new(),
-            compose_sets: [vk::DescriptorSet::null(); 2],
+            compose_2x: [[vk::DescriptorSet::null(); 2]; 1],
+            compose_3x: [[vk::DescriptorSet::null(); 2]; 2],
+            compose_4x: [[vk::DescriptorSet::null(); 2]; 3],
             ubufs: Vec::new(),
             cmd_pool: vk::CommandPool::null(),
             ring: Vec::new(),
@@ -503,35 +508,45 @@ impl FrameGen {
 
         let flv = levels[finest];
         let scale = (1u32 << finest) as f32;
-        let cp = ComposeParams {
-            size: [w as i32, h as i32],
-            grid: [flv.gw as i32, flv.gh as i32],
-            t: 0.5,
-            block: BLOCK as f32 * scale,
-            vscale: scale,
-            swap_rb: if swap_rb { 1.0 } else { 0.0 },
+        let mut build_compose_for_t = |t: f32| -> Result<[vk::DescriptorSet; 2], String> {
+            let cp = ComposeParams {
+                size: [w as i32, h as i32],
+                grid: [flv.gw as i32, flv.gh as i32],
+                t,
+                block: BLOCK as f32 * scale,
+                vscale: scale,
+                swap_rb: if swap_rb { 1.0 } else { 0.0 },
+            };
+            let cub = g.host_buffer(std::mem::size_of::<ComposeParams>() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER, Some(bytes_of(&cp)))?;
+            let mut pair = [vk::DescriptorSet::null(); 2];
+            for b in 0..2 {
+                let (sa, sb) = (1 - b, b);
+                let set = g.alloc_set(co_l)?;
+                g.write_set(
+                    set,
+                    &[
+                        Bind::Sampled(g.slots[sa].color.view),
+                        Bind::Sampled(g.slots[sb].color.view),
+                        Bind::Sampled(g.slots[sa].luma[0].view),
+                        Bind::Sampled(g.slots[sb].luma[0].view),
+                        Bind::Sampled(g.fields[finest][1].view),
+                        Bind::Sampler(smp),
+                        Bind::Storage(g.out.view),
+                        Bind::Uniform(cub.buf),
+                        Bind::Sampler(smp),
+                    ],
+                );
+                pair[b] = set;
+            }
+            g.ubufs.push(cub);
+            Ok(pair)
         };
-        let cub = g.host_buffer(std::mem::size_of::<ComposeParams>() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER, Some(bytes_of(&cp)))?;
-        for b in 0..2 {
-            let (sa, sb) = (1 - b, b);
-            let set = g.alloc_set(co_l)?;
-            g.write_set(
-                set,
-                &[
-                    Bind::Sampled(g.slots[sa].color.view),
-                    Bind::Sampled(g.slots[sb].color.view),
-                    Bind::Sampled(g.slots[sa].luma[0].view),
-                    Bind::Sampled(g.slots[sb].luma[0].view),
-                    Bind::Sampled(g.fields[finest][1].view),
-                    Bind::Sampler(smp),
-                    Bind::Storage(g.out.view),
-                    Bind::Uniform(cub.buf),
-                    Bind::Sampler(smp),
-                ],
-            );
-            g.compose_sets[b] = set;
-        }
-        g.ubufs.push(cub);
+        g.compose_2x[0] = build_compose_for_t(0.5)?;
+        g.compose_3x[0] = build_compose_for_t(1.0 / 3.0)?;
+        g.compose_3x[1] = build_compose_for_t(2.0 / 3.0)?;
+        g.compose_4x[0] = build_compose_for_t(0.25)?;
+        g.compose_4x[1] = build_compose_for_t(0.50)?;
+        g.compose_4x[2] = build_compose_for_t(0.75)?;
 
         // Commands and sync.
         let cpi = vk::CommandPoolCreateInfo::default()
@@ -547,7 +562,13 @@ impl FrameGen {
                 let mut s = vk::Semaphore::null();
                 check((d.fp.create_semaphore)(dev, &vk::SemaphoreCreateInfo::default(), std::ptr::null(), &mut s), "vkCreateSemaphore").map(|_| s)
             };
-            g.ring.push(RingEntry { cmd, fence, acquired: sem()?, real_done: sem()?, gen_done: sem()? });
+            g.ring.push(RingEntry {
+                cmd,
+                fence,
+                acquired: [sem()?, sem()?, sem()?],
+                real_done: sem()?,
+                gen_done: [sem()?, sem()?, sem()?],
+            });
         }
 
         // Move every image of ours into GENERAL once.
@@ -676,10 +697,10 @@ impl FrameGen {
         self.pushed = 0;
     }
 
-    /// Replace one present by two: the generated in-between frame, then the
-    /// real one. Returns the real present's result to the game and whether
-    /// a frame was generated.
-    pub unsafe fn present(&mut self, queue: vk::Queue, info: &vk::PresentInfoKHR<'_>) -> (vk::Result, bool) {
+    /// Replace one present by up to `multiplier` presents (2x, 3x, or 4x):
+    /// `multiplier - 1` evenly-spaced interpolated sub-frames, then the real one.
+    /// Returns the real present's result to the game and how many frames were generated.
+    pub unsafe fn present(&mut self, queue: vk::Queue, info: &vk::PresentInfoKHR<'_>, multiplier: u32) -> (vk::Result, u64) {
         let t0 = Instant::now();
         let fp = &self.d.fp;
         let sw = &self.d.swap;
@@ -696,17 +717,21 @@ impl FrameGen {
         let real = self.images[real_index as usize];
         let nb = 1 - self.newest;
 
-        // A second swapchain image for the generated frame. Don't block the
-        // game for long: skip generation if none frees up in 50 ms.
-        let mut gen_index = 0u32;
-        let mut gen = false;
-        if self.pushed >= 1 {
-            let r = (sw.acquire_next_image_khr)(dev, self.swapchain, 50_000_000, acquired, vk::Fence::null(), &mut gen_index);
-            gen = r == vk::Result::SUCCESS || r == vk::Result::SUBOPTIMAL_KHR;
-            if !gen {
-                self.skipped += 1;
+        let want = (multiplier.saturating_sub(1) as usize).min(MAX_GEN);
+        let mut gen_indices: Vec<u32> = Vec::with_capacity(want);
+        if self.pushed >= 1 && want > 0 {
+            for k in 0..want {
+                let mut idx = 0u32;
+                let r = (sw.acquire_next_image_khr)(dev, self.swapchain, 25_000_000, acquired[k], vk::Fence::null(), &mut idx);
+                if r == vk::Result::SUCCESS || r == vk::Result::SUBOPTIMAL_KHR {
+                    gen_indices.push(idx);
+                } else {
+                    self.skipped += (want - k) as u64;
+                    break;
+                }
             }
         }
+        let gen_count = gen_indices.len();
 
         let _ = (fp.reset_fences)(dev, 1, &fence);
         let _ = (fp.reset_command_buffer)(cmd, vk::CommandBufferResetFlags::empty());
@@ -728,8 +753,8 @@ impl FrameGen {
             self.dispatch(cmd, if l == 0 { 0 } else { 1 }, self.pyr_sets[nb][l], lv.w.div_ceil(16), lv.h.div_ceil(16));
         }
 
-        // 3. Motion search and the in-between frame, into a swapchain image.
-        if gen {
+        // 3. Motion search ONCE, then compose 1..=3 evenly-spaced sub-frames.
+        if gen_count > 0 {
             for p in &self.passes {
                 // search (2): one workgroup per block; median (3): 8x8 blocks per group
                 if p.pipeline == 2 {
@@ -738,26 +763,33 @@ impl FrameGen {
                     self.dispatch(cmd, p.pipeline, p.sets[nb], p.gw.div_ceil(8), p.gh.div_ceil(8));
                 }
             }
-            self.dispatch(cmd, 4, self.compose_sets[nb], self.w.div_ceil(16), self.h.div_ceil(16));
-            let target = self.images[gen_index as usize];
-            self.memory_barrier(cmd, S::COMPUTE_SHADER, S::TRANSFER, A::SHADER_WRITE, A::TRANSFER_READ);
-            self.image_barrier(cmd, target, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, S::TRANSFER, S::TRANSFER, A::empty(), A::TRANSFER_WRITE);
-            self.copy_full(cmd, self.out.image, L::GENERAL, target, L::TRANSFER_DST_OPTIMAL);
-            self.image_barrier(cmd, target, L::TRANSFER_DST_OPTIMAL, L::PRESENT_SRC_KHR, S::TRANSFER, S::BOTTOM_OF_PIPE, A::TRANSFER_WRITE, A::empty());
-            self.memory_barrier(cmd, S::TRANSFER, S::COMPUTE_SHADER, A::TRANSFER_READ, A::SHADER_WRITE);
+            let compose_slice: &[[vk::DescriptorSet; 2]] = match gen_count {
+                1 => &self.compose_2x,
+                2 => &self.compose_3x,
+                _ => &self.compose_4x,
+            };
+            for (k, &gen_index) in gen_indices.iter().enumerate() {
+                self.dispatch(cmd, 4, compose_slice[k][nb], self.w.div_ceil(16), self.h.div_ceil(16));
+                let target = self.images[gen_index as usize];
+                self.memory_barrier(cmd, S::COMPUTE_SHADER, S::TRANSFER, A::SHADER_WRITE, A::TRANSFER_READ);
+                self.image_barrier(cmd, target, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, S::TRANSFER, S::TRANSFER, A::empty(), A::TRANSFER_WRITE);
+                self.copy_full(cmd, self.out.image, L::GENERAL, target, L::TRANSFER_DST_OPTIMAL);
+                self.image_barrier(cmd, target, L::TRANSFER_DST_OPTIMAL, L::PRESENT_SRC_KHR, S::TRANSFER, S::BOTTOM_OF_PIPE, A::TRANSFER_WRITE, A::empty());
+                self.memory_barrier(cmd, S::TRANSFER, S::COMPUTE_SHADER, A::TRANSFER_READ, A::SHADER_WRITE);
+            }
         }
         let _ = (fp.end_command_buffer)(cmd);
 
-        // Wait for the game's rendering (its present semaphores) and for the
-        // acquired image; signal one semaphore per present.
+        // Wait for the game's rendering and all acquired swapchain images;
+        // signal one semaphore per present.
         let mut waits: Vec<vk::Semaphore> =
             (0..info.wait_semaphore_count as usize).map(|i| *info.p_wait_semaphores.add(i)).collect();
         let mut stages = vec![S::ALL_COMMANDS; waits.len()];
         let mut signals = vec![real_done];
-        if gen {
-            waits.push(acquired);
+        for k in 0..gen_count {
+            waits.push(acquired[k]);
             stages.push(S::TRANSFER);
-            signals.push(gen_done);
+            signals.push(gen_done[k]);
         }
         let cmds = [cmd];
         let si = vk::SubmitInfo::default()
@@ -768,17 +800,18 @@ impl FrameGen {
         let r = (fp.queue_submit)(queue, 1, &si, fence);
         if r != vk::Result::SUCCESS {
             log(&format!("vkQueueSubmit failed: {r:?}"));
-            return (r, false);
+            return (r, 0);
         }
 
         let swapchains = [self.swapchain];
-        if gen {
+        for (k, &gen_index) in gen_indices.iter().enumerate() {
             let idx = [gen_index];
-            let sems = [gen_done];
+            let sems = [gen_done[k]];
             let pi = vk::PresentInfoKHR::default().wait_semaphores(&sems).swapchains(&swapchains).image_indices(&idx);
             let _ = (sw.queue_present_khr)(queue, &pi);
-            self.generated += 1;
         }
+        self.generated += gen_count as u64;
+
         let sems = [real_done];
         let mut real_info = *info;
         real_info.wait_semaphore_count = 1;
@@ -788,7 +821,7 @@ impl FrameGen {
         self.newest = nb;
         self.pushed += 1;
         self.window_real += 1;
-        if gen {
+        if gen_count > 0 {
             if let Some((path, n)) = self.dump.clone() {
                 if self.pushed >= n {
                     self.dump_output(queue, fence, &path);
@@ -800,9 +833,10 @@ impl FrameGen {
         if self.last_log.elapsed().as_secs_f64() >= 5.0 {
             let secs = self.last_log.elapsed().as_secs_f64();
             log(&format!(
-                "{:.0} real fps -> {:.0} presented fps ({} generated, {} skipped, {:.2} ms/frame in the layer on the CPU)",
+                "{:.0} real fps -> {:.0} presented fps ({}x target, {} generated, {} skipped, {:.2} ms/frame in the layer on the CPU)",
                 self.window_real as f64 / secs,
                 (self.window_real + self.generated) as f64 / secs,
+                multiplier,
                 self.generated,
                 self.skipped,
                 self.spent / self.window_real.max(1) as f64
@@ -813,7 +847,7 @@ impl FrameGen {
             self.skipped = 0;
             self.spent = 0.0;
         }
-        (result, gen)
+        (result, gen_count as u64)
     }
 
     /// Debugging and end-to-end tests: write the last generated frame to a
@@ -874,7 +908,11 @@ impl FrameGen {
             let _ = (fp.device_wait_idle)(dev);
             for e in &self.ring {
                 (fp.destroy_fence)(dev, e.fence, std::ptr::null());
-                for s in [e.acquired, e.real_done, e.gen_done] {
+                (fp.destroy_semaphore)(dev, e.real_done, std::ptr::null());
+                for s in e.acquired {
+                    (fp.destroy_semaphore)(dev, s, std::ptr::null());
+                }
+                for s in e.gen_done {
                     (fp.destroy_semaphore)(dev, s, std::ptr::null());
                 }
             }

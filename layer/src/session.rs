@@ -27,14 +27,34 @@ pub fn exe_name() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-/// Generation is off until switched on in the tray, except for programs
-/// started with `ghostframe run` (ENABLE_GHOSTFRAME=1).
-fn default_on() -> bool {
-    std::env::var("ENABLE_GHOSTFRAME").is_ok_and(|v| v == "1")
+/// Default multiplier when not overridden in games.cfg:
+/// off (1) unless ENABLE_GHOSTFRAME=1 is set (in which case GHOSTFRAME_MULTIPLIER or 4).
+fn default_multiplier() -> u32 {
+    if std::env::var("ENABLE_GHOSTFRAME").is_ok_and(|v| v == "1") {
+        std::env::var("GHOSTFRAME_MULTIPLIER")
+            .ok()
+            .and_then(|v| v.trim_end_matches(['x', 'X']).parse::<u32>().ok())
+            .map(|m| m.clamp(1, 4))
+            .unwrap_or(4)
+    } else {
+        1
+    }
 }
 
-/// `enabled` for `exe` from a games.cfg text.
-pub fn enabled_in(cfg: &str, exe: &str, default: bool) -> bool {
+/// Parse a multiplier value from games.cfg: off/0/1 -> 1, 2/2x -> 2, 3/3x -> 3, on/4/4x -> 4.
+fn parse_multiplier(value: &str) -> u32 {
+    let v = value.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "off" | "0" | "1" | "1x" | "false" => 1,
+        "2" | "2x" => 2,
+        "3" | "3x" => 3,
+        "on" | "4" | "4x" | "true" => 4,
+        _ => v.trim_end_matches('x').parse::<u32>().map(|m| m.clamp(1, 4)).unwrap_or(4),
+    }
+}
+
+/// Multiplier for `exe` from a games.cfg text (1 = off, 2 = 2x, 3 = 3x, 4 = 4x).
+pub fn multiplier_in(cfg: &str, exe: &str, default: u32) -> u32 {
     for line in cfg.lines() {
         let line = line.trim();
         if line.starts_with('#') {
@@ -42,7 +62,7 @@ pub fn enabled_in(cfg: &str, exe: &str, default: bool) -> bool {
         }
         if let Some((name, value)) = line.rsplit_once('=') {
             if name.trim().eq_ignore_ascii_case(exe) {
-                return !value.trim().eq_ignore_ascii_case("off");
+                return parse_multiplier(value);
             }
         }
     }
@@ -65,7 +85,7 @@ pub struct Session {
     cfg_path: PathBuf,
     cfg_mtime: Option<SystemTime>,
     exe: String,
-    pub enabled: bool,
+    pub multiplier: u32,
     tick: Instant,
     real: u64,
     shown: u64,
@@ -81,7 +101,7 @@ impl Session {
             cfg_path: dir.join("games.cfg"),
             cfg_mtime: None,
             exe: exe_name(),
-            enabled: default_on(),
+            multiplier: default_multiplier(),
             tick: Instant::now(),
             real: 0,
             shown: 0,
@@ -97,11 +117,15 @@ impl Session {
         }
         self.cfg_mtime = mtime;
         let cfg = std::fs::read_to_string(&self.cfg_path).unwrap_or_default();
-        let enabled = enabled_in(&cfg, &self.exe, default_on());
-        if enabled != self.enabled {
-            crate::log(&format!("frame generation {} for {} (from the tray)", if enabled { "on" } else { "off" }, self.exe));
+        let mult = multiplier_in(&cfg, &self.exe, default_multiplier());
+        if mult != self.multiplier {
+            if mult <= 1 {
+                crate::log(&format!("frame generation off for {} (from the tray/config)", self.exe));
+            } else {
+                crate::log(&format!("frame generation {}x for {} (from the tray/config)", mult, self.exe));
+            }
         }
-        self.enabled = enabled;
+        self.multiplier = mult;
     }
 
     /// Call on every real present; `generated` is how many extra frames
@@ -115,14 +139,15 @@ impl Session {
         }
         self.poll_config();
         let json = format!(
-            "{{\"pid\":{},\"exe\":\"{}\",\"width\":{},\"height\":{},\"real_fps\":{:.1},\"shown_fps\":{:.1},\"enabled\":{}}}",
+            "{{\"pid\":{},\"exe\":\"{}\",\"width\":{},\"height\":{},\"real_fps\":{:.1},\"shown_fps\":{:.1},\"enabled\":{},\"multiplier\":{}}}",
             std::process::id(),
             json_escape(&self.exe),
             width,
             height,
             self.real as f64 / secs,
             self.shown as f64 / secs,
-            self.enabled
+            self.multiplier > 1,
+            self.multiplier
         );
         // Write-then-rename so the tray never reads half a file.
         let tmp = self.status_path.with_extension("tmp");
@@ -145,10 +170,13 @@ impl Drop for Session {
 mod tests {
     #[test]
     fn config_lookup() {
-        let cfg = "# comment\nGame.exe=off\nOther.exe = on\n";
-        assert!(!super::enabled_in(cfg, "game.exe", true));
-        assert!(super::enabled_in(cfg, "Other.exe", false));
-        assert!(!super::enabled_in(cfg, "missing.exe", false));
-        assert!(super::enabled_in(cfg, "missing.exe", true));
+        let cfg = "# comment\nGame.exe=off\nOther.exe = on\nSky.exe=4x\nTwo.exe=2x\nThree.exe=3x\n";
+        assert_eq!(super::multiplier_in(cfg, "game.exe", 4), 1);
+        assert_eq!(super::multiplier_in(cfg, "Other.exe", 1), 4);
+        assert_eq!(super::multiplier_in(cfg, "sky.exe", 1), 4);
+        assert_eq!(super::multiplier_in(cfg, "two.exe", 1), 2);
+        assert_eq!(super::multiplier_in(cfg, "three.exe", 1), 3);
+        assert_eq!(super::multiplier_in(cfg, "missing.exe", 1), 1);
+        assert_eq!(super::multiplier_in(cfg, "missing.exe", 4), 4);
     }
 }
