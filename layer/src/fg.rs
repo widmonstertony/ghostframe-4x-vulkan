@@ -541,12 +541,16 @@ impl FrameGen {
             g.ubufs.push(cub);
             Ok(pair)
         };
-        g.compose_2x[0] = build_compose_for_t(0.5)?;
-        g.compose_3x[0] = build_compose_for_t(1.0 / 3.0)?;
-        g.compose_3x[1] = build_compose_for_t(2.0 / 3.0)?;
-        g.compose_4x[0] = build_compose_for_t(0.25)?;
-        g.compose_4x[1] = build_compose_for_t(0.50)?;
-        g.compose_4x[2] = build_compose_for_t(0.75)?;
+        let c2_0 = build_compose_for_t(0.5)?;
+        let c3_0 = build_compose_for_t(1.0 / 3.0)?;
+        let c3_1 = build_compose_for_t(2.0 / 3.0)?;
+        let c4_0 = build_compose_for_t(0.25)?;
+        let c4_1 = build_compose_for_t(0.50)?;
+        let c4_2 = build_compose_for_t(0.75)?;
+        drop(build_compose_for_t);
+        g.compose_2x = [c2_0];
+        g.compose_3x = [c3_0, c3_1];
+        g.compose_4x = [c4_0, c4_1, c4_2];
 
         // Commands and sync.
         let cpi = vk::CommandPoolCreateInfo::default()
